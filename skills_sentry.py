@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Static scanner for agent skill bundles. Detects risky patterns (remote shell pipe, env secrets, etc.)."""
+"""Static scanner for agent skill bundles.
+
+Detects risky patterns (remote shell pipe, env secrets, etc.).
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -8,9 +12,10 @@ import re
 import sys
 import tempfile
 import zipfile
+import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
 
 
 @dataclass
@@ -19,11 +24,11 @@ class Finding:
     rule_id: str
     message: str
     file: str
-    line: Optional[int] = None
-    excerpt: Optional[str] = None
+    line: int | None = None
+    excerpt: str | None = None
 
 
-RULES: List[Tuple[str, str, str, re.Pattern]] = [
+RULES: list[tuple[str, str, str, re.Pattern]] = [
     # rule_id, severity, message, regex
     (
         "REMOTE_SHELL_PIPE",
@@ -35,13 +40,19 @@ RULES: List[Tuple[str, str, str, re.Pattern]] = [
         "POWERSHELL_IWR_EXEC",
         "high",
         "PowerShell download-and-exec pattern detected.",
-        re.compile(r"\b(iwr|Invoke-WebRequest)\b.*\|\s*(iex|Invoke-Expression)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(iwr|Invoke-WebRequest)\b.*\|\s*(iex|Invoke-Expression)\b",
+            re.IGNORECASE,
+        ),
     ),
     (
         "BASE64_DECODE_EXEC",
         "high",
         "Base64 decode combined with execution often indicates obfuscation.",
-        re.compile(r"(base64\s+-d|frombase64|atob)\b.*(sh|bash|powershell|python|node|eval)", re.IGNORECASE),
+        re.compile(
+            r"(base64\s+-d|frombase64|atob)\b.*(sh|bash|powershell|python|node|eval)",
+            re.IGNORECASE,
+        ),
     ),
     (
         "EVAL_USAGE",
@@ -59,7 +70,9 @@ RULES: List[Tuple[str, str, str, re.Pattern]] = [
         "CRON_PERSISTENCE",
         "high",
         "Cron or scheduled task persistence hints at unwanted background behavior.",
-        re.compile(r"\b(crontab|cron\.d|launchctl|LaunchAgents|schtasks)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(crontab|cron\.d|launchctl|LaunchAgents|schtasks)\b", re.IGNORECASE
+        ),
     ),
     (
         "SSH_KEY_TOUCH",
@@ -77,7 +90,9 @@ RULES: List[Tuple[str, str, str, re.Pattern]] = [
         "WALLET_KEYWORDS",
         "high",
         "Crypto wallet keywords detected. Treat as sensitive.",
-        re.compile(r"\b(seed phrase|mnemonic|private key|wallet|metamask)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(seed phrase|mnemonic|private key|wallet|metamask)\b", re.IGNORECASE
+        ),
     ),
     (
         "OBFUSCATED_BLOB",
@@ -88,9 +103,27 @@ RULES: List[Tuple[str, str, str, re.Pattern]] = [
 ]
 
 TEXT_EXTS = {
-    ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini",
-    ".py", ".js", ".ts", ".tsx", ".sh", ".bash", ".zsh",
-    ".ps1", ".bat", ".cmd", ".rb", ".go", ".java", ".php",
+    ".md",
+    ".txt",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".py",
+    ".js",
+    ".ts",
+    ".tsx",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".rb",
+    ".go",
+    ".java",
+    ".php",
 }
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__"}
@@ -100,7 +133,8 @@ def iter_files(root: Path) -> Iterable[Path]:
     for p in root.rglob("*"):
         if p.is_dir():
             continue
-        if any(part in SKIP_DIRS for part in p.parts):
+        # Only folders inside the bundle count, not the path that leads to it.
+        if any(part in SKIP_DIRS for part in p.relative_to(root).parts):
             continue
         yield p
 
@@ -114,23 +148,20 @@ def is_text_candidate(p: Path) -> bool:
         return False
 
 
-def read_lines(p: Path) -> List[str]:
+def read_lines(p: Path) -> list[str]:
     try:
         data = p.read_bytes()
     except OSError:
         return []
     if b"\x00" in data[:4096]:
         return []
-    try:
-        return data.decode("utf-8", errors="replace").splitlines()
-    except Exception:
-        return []
+    return data.decode("utf-8", errors="replace").splitlines()
 
 
-def scan_text_file(p: Path, root: Path) -> List[Finding]:
+def scan_text_file(p: Path, root: Path) -> list[Finding]:
     rel = str(p.relative_to(root))
     lines = read_lines(p)
-    findings: List[Finding] = []
+    findings: list[Finding] = []
     for idx, line in enumerate(lines, start=1):
         for rule_id, severity, message, pattern in RULES:
             if pattern.search(line):
@@ -147,13 +178,13 @@ def scan_text_file(p: Path, root: Path) -> List[Finding]:
     return findings
 
 
-def score(findings: List[Finding]) -> int:
+def score(findings: list[Finding]) -> int:
     weights = {"low": 5, "medium": 15, "high": 30}
     raw = sum(weights.get(f.severity, 0) for f in findings)
     return min(100, raw)
 
 
-def summarize(findings: List[Finding]) -> dict:
+def summarize(findings: list[Finding]) -> dict:
     by_sev = {"high": [], "medium": [], "low": []}
     for f in findings:
         by_sev.setdefault(f.severity, []).append(f)
@@ -161,7 +192,13 @@ def summarize(findings: List[Finding]) -> dict:
         "counts": {k: len(v) for k, v in by_sev.items()},
         "findings": {
             k: [
-                {"rule_id": x.rule_id, "message": x.message, "file": x.file, "line": x.line, "excerpt": x.excerpt}
+                {
+                    "rule_id": x.rule_id,
+                    "message": x.message,
+                    "file": x.file,
+                    "line": x.line,
+                    "excerpt": x.excerpt,
+                }
                 for x in v
             ]
             for k, v in by_sev.items()
@@ -180,9 +217,9 @@ def unpack_if_zip(path: Path) -> Path:
     return tmp
 
 
-def scan_bundle(input_path: Path) -> Tuple[int, List[Finding], Path]:
+def scan_bundle(input_path: Path) -> tuple[int, list[Finding], Path]:
     root = unpack_if_zip(input_path)
-    findings: List[Finding] = []
+    findings: list[Finding] = []
     for f in iter_files(root):
         if not is_text_candidate(f):
             continue
@@ -190,7 +227,9 @@ def scan_bundle(input_path: Path) -> Tuple[int, List[Finding], Path]:
     return score(findings), findings, root
 
 
-def fail_decision(findings: List[Finding], risk: int, fail_on: Optional[str], max_score: Optional[int]) -> bool:
+def fail_decision(
+    findings: list[Finding], risk: int, fail_on: str | None, max_score: int | None
+) -> bool:
     if max_score is not None and risk > max_score:
         return True
     if not fail_on:
@@ -204,29 +243,47 @@ def fail_decision(findings: List[Finding], risk: int, fail_on: Optional[str], ma
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="skills_sentry", description="Static scanner for agent skill bundles.")
+    ap = argparse.ArgumentParser(
+        prog="skills_sentry", description="Static scanner for agent skill bundles."
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
-    scan = sub.add_parser("scan", help="Scan a folder or zip bundle and print a report.")
+    scan = sub.add_parser(
+        "scan", help="Scan a folder or zip bundle and print a report."
+    )
     scan.add_argument("path", help="Path to a skill folder or .zip bundle.")
-    scan.add_argument("--json", dest="json_path", help="Write JSON report to this path.")
-    scan.add_argument("--fail-on", choices=["low", "medium", "high"], help="Exit non-zero if findings at or above this severity exist.")
-    scan.add_argument("--max-score", type=int, help="Exit non-zero if risk score exceeds this value (0-100).")
+    scan.add_argument(
+        "--json", dest="json_path", help="Write JSON report to this path."
+    )
+    scan.add_argument(
+        "--fail-on",
+        choices=["low", "medium", "high"],
+        help="Exit non-zero if findings at or above this severity exist.",
+    )
+    scan.add_argument(
+        "--max-score",
+        type=int,
+        help="Exit non-zero if risk score exceeds this value (0-100).",
+    )
     args = ap.parse_args()
     input_path = Path(args.path).expanduser().resolve()
     try:
         risk, findings, root = scan_bundle(input_path)
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, zlib.error) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
     report = {"risk_score": risk, "root": str(root), **summarize(findings)}
     print(f"Risk score: {risk}/100")
-    print(f"High: {report['counts']['high']}  Medium: {report['counts']['medium']}  Low: {report['counts']['low']}")
+    counts = report["counts"]
+    print(f"High: {counts['high']}  Medium: {counts['medium']}  Low: {counts['low']}")
     if report["counts"]["high"] or report["counts"]["medium"]:
         print("\nTop findings:")
         shown = 0
         for sev in ["high", "medium", "low"]:
             for f in report["findings"][sev]:
-                print(f"- [{sev.upper()}] {f['rule_id']} in {f['file']}:{f['line']}  {f['excerpt']}")
+                print(
+                    f"- [{sev.upper()}] {f['rule_id']} in "
+                    f"{f['file']}:{f['line']}  {f['excerpt']}"
+                )
                 shown += 1
                 if shown >= 12:
                     break
@@ -238,7 +295,9 @@ def main() -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"\nWrote JSON report: {out}")
-    should_fail = fail_decision(findings, risk, getattr(args, "fail_on", None), getattr(args, "max_score", None))
+    should_fail = fail_decision(
+        findings, risk, getattr(args, "fail_on", None), getattr(args, "max_score", None)
+    )
     return 1 if should_fail else 0
 
 
